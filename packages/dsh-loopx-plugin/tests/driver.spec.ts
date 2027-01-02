@@ -3976,6 +3976,125 @@ describe('driver background-job wait ownership across jobId reuse (Issue #8532)'
   })
 })
 
+describe('driver background-job wait ownership on session restore (Issue #8532)', () => {
+  it.each(['bound', 'no-step', 'one-completion'] as const)(
+    'honors live owned build wait on restore (%s) without breaking owed selection recovery',
+    async variant => {
+      const host = fakeAgent()
+      const original = 'dsh-prior-original-turn'
+      const todoId = 'todo-build'
+      const jobId = 'build'
+      const source = {
+        kind: 'loopx-continuation',
+        schemaVersion: 'loopx_dsh_continuation_v0',
+        goalId,
+        agentId,
+        turnInstanceId: original,
+        selectionRequired: true,
+      } as const
+      host.appendEvent(userSkillInvocationEvent())
+      host.appendEvent(sessionEvent('turn/start', { turn: 0 }))
+      host.appendEvent(sessionEvent('user/message', {
+        ...userMessage('Continue the original Turn.'),
+        source,
+      }))
+      if (variant !== 'no-step') {
+        host.appendEvent(sessionEvent('step/start', { turn: 0, step: 0 }))
+      }
+      host.appendEvent(sessionEvent('turn/end', { turn: 0, reason: { kind: 'completed' } }))
+
+      const fixture = runnerFixture()
+      const observed: string[] = []
+      let registeredWait = false
+      let driver!: LoopXContinuationDriver
+      const runner: FileRunner = async (file, args, options) => {
+        if (args.includes('receipt')) {
+          observed.push(args[args.indexOf('--turn-instance-id') + 1] ?? '')
+          const identity = { goal_id: goalId, agent_id: agentId, turn_instance_id: original }
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify({
+              ok: true,
+              schema_version: 'quota_receipt_readback_v0',
+              ...identity,
+              heartbeat_receipt: {
+                status: 'committed',
+                turn_instance_id: original,
+                ...(variant === 'bound'
+                  ? { settlement_identity: identity }
+                  : { selection_required: true, settlement_binding_owed: true }),
+              },
+            }),
+          }
+        }
+        if (args.includes('should-run')) {
+          if (!registeredWait) {
+            registeredWait = true
+            driver.registerBackgroundJobWait(host.agent, { todoId, jobId })
+          }
+          const base = await fixture.runner(file, args, options)
+          const parsed = JSON.parse(base.stdout) as Record<string, unknown>
+          return {
+            ...base,
+            stdout: JSON.stringify({
+              ...parsed,
+              selected_todo: { todo_id: todoId },
+            }),
+          }
+        }
+        return fixture.runner(file, args, options)
+      }
+
+      const originalRunMaintenance = host.agent.runMaintenance.bind(host.agent)
+      let maintenanceDone: Promise<unknown> | undefined
+      vi.spyOn(host.agent, 'runMaintenance').mockImplementation(task => {
+        const result = originalRunMaintenance(task)
+        maintenanceDone = result
+        return result
+      })
+
+      driver = new LoopXContinuationDriver({
+        isLiveAgent: agent => agent === host.agent,
+        runner,
+        makeTurnInstanceId: () => 'fresh-turn',
+        retryDelaysMs: [0, 0],
+      })
+      try {
+        driver.observeAgent(host.agent)
+        await waitFor(() => maintenanceDone !== undefined)
+        await maintenanceDone
+        await new Promise<void>(resolve => setTimeout(resolve, 10))
+
+        expect(observed).toEqual(variant === 'no-step' ? [] : [original])
+        expect(fixture.quotaCalls).toHaveLength(1)
+        expect(fixture.quotaCalls[0]).toContain(variant === 'one-completion' ? original : 'fresh-turn')
+        expect(driver.evaluateBackgroundJobWait(host.agent, todoId)).toMatchObject({
+          action: 'wait_for_owned_job',
+          shouldRun: false,
+          blockingJobIds: [jobId],
+        })
+
+        if (variant === 'one-completion') {
+          expect(fixture.heartbeatCalls).toBe(1)
+          expect(fixture.heartbeatArgv[0]).toContain(original)
+          expect(host.nextTurn).toHaveLength(1)
+          expect(host.nextTurn[0]?.source).toMatchObject({
+            kind: 'loopx-continuation',
+            turnInstanceId: original,
+          })
+        } else {
+          expect(fixture.heartbeatCalls).toBe(0)
+          expect(fixture.heartbeatArgv).toHaveLength(0)
+          expect(host.nextTurn).toHaveLength(0)
+        }
+      } finally {
+        await driver.dispose()
+      }
+    },
+  )
+})
+
 describe.skipIf(process.platform === 'win32')(
   'continuation Core command route parity through the real resolver',
   () => {

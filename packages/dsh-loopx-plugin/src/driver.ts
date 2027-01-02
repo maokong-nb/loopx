@@ -1897,13 +1897,18 @@ export class LoopXContinuationDriver {
       state.activation.pendingSelection = undefined
     }
     state.retrySelection = false
+    const hasOwedSelectionRecovery = turnInstanceId !== undefined
     turnInstanceId ??= this.makeTurnInstanceId()
     const quota = await this.readQuota(
       command,
       state.agent,
       binding,
       turnInstanceId,
-      { signal, includeSelectedTodo: this.tracksSettledTodoUnits },
+      {
+        signal,
+        includeSelectedTodo: this.tracksSettledTodoUnits
+          || this.waitRegistry.hasLiveWait(String(state.agent.id)),
+      },
     )
     diagnostics.quota = quota
     this.ensureReady(state, signal, session)
@@ -1962,7 +1967,7 @@ export class LoopXContinuationDriver {
         receiptId: null,
         ownerStop: Boolean(retained.goalBarPaused) || state.pauseAfterTurnError,
         hasIndependentExecutableTodo: false,
-        hasOwedSettlementOrReplan: selection !== undefined,
+        hasOwedSettlementOrReplan: hasOwedSelectionRecovery,
         source: 'driver',
       })
       if (!waitDecision.shouldRun) {
@@ -2168,7 +2173,11 @@ export class LoopXContinuationDriver {
     if (reference === undefined) return quota
     // Retry the exact saved page on transport loss, outside the guard retry.
     const decision = await readQuotaCapture(
-      command, reference, options, revalidateOnly, includeSelectedTodo,
+      command,
+      reference,
+      options,
+      revalidateOnly,
+      includeSelectedTodo || this.waitRegistry.hasLiveWait(String(agent.id)),
     )
     if (!rawAdmission(decision)) {
       throw new LoopXCliError('invalid_schema', 'LoopX quota capture did not match the bound Goal', false)
